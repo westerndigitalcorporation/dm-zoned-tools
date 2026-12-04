@@ -459,8 +459,14 @@ int dmz_get_dev_zones(struct dmz_dev *dev)
 				ret = -1;
 				goto out;
 			}
+			/* zloop reports FULL zones with wp = ULLONG_MAX: normalise before the offset add */
+			if (dmz_zone_cond(blkz) == BLK_ZONE_COND_FULL)
+				blkz->wp = blkz->start + blkz->len;
+			else if (blkz->wp < blkz->start || blkz->wp - blkz->start > blkz->len)
+				blkz->wp = (__u64)-1;	/* unusable wp: keep a sentinel */
 			blkz->start += sector_offset;
-			blkz->wp += sector_offset;
+			if (blkz->wp != (__u64)-1)
+				blkz->wp += sector_offset;
 			if (dev->flags & DMZ_VVERBOSE)
 				dmz_print_zone(dev, bdev, blkz);
 
