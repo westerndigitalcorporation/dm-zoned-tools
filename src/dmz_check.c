@@ -57,6 +57,13 @@ static int dmz_read_zone_bitmap(struct dmz_dev *dev, struct dmz_meta_set *mset,
 	unsigned int b;
 	int ret;
 
+	/* An out-of-range zone ID (corrupted mapping) has no bitmap */
+	if (zone_id >= dev->nr_zones) {
+		fprintf(stderr, "Invalid zone %u (%u zones)\n",
+			zone_id, dev->nr_zones);
+		return -1;
+	}
+
 	/* Allocate a buffer */
 	bitmap_buf = calloc(dev->zone_nr_bitmap_blocks, DMZ_BLOCK_SIZE);
 	if (!bitmap_buf) {
@@ -92,6 +99,13 @@ static int dmz_write_zone_bitmap(struct dmz_dev *dev, struct dmz_meta_set *mset,
 	__u64 bitmap_block;
 	unsigned int b;
 	int ret;
+
+	/* An out-of-range zone ID (corrupted mapping) has no bitmap */
+	if (zone_id >= dev->nr_zones) {
+		fprintf(stderr, "Invalid zone %u (%u zones)\n",
+			zone_id, dev->nr_zones);
+		return -1;
+	}
 
 	bitmap_block = mset->bitmap_block +
 		(zone_id * dev->zone_nr_bitmap_blocks);
@@ -302,6 +316,9 @@ static int dmz_check_chunk_mapping(struct dmz_dev *dev,
 	}
 
 	if (bzone_id == DMZ_MAP_UNMAPPED) {
+		/* Invalid data zone already reported: do not index past dev->zones */
+		if (dzone_id >= dev->nr_zones)
+			goto out;
 		dzone = &dev->zones[dzone_id];
 		if (dmz_zone_seq_req(dzone) && dmz_zone_empty(dzone)) {
 			dmz_err(dev, ind,
@@ -337,7 +354,7 @@ static int dmz_check_chunk_mapping(struct dmz_dev *dev,
 	    bzone_id >= dev->nr_zones) {
 		dmz_err(dev, ind,
 			"Chunk %u: invalid buffer zone %u\n",
-			chunk, dzone_id);
+			chunk, bzone_id);
 		errors++;
 		if (dmz_repair_dev(dev))
 			bzone_id = DMZ_MAP_UNMAPPED;
@@ -416,6 +433,31 @@ static int dmz_check_mapping(struct dmz_dev *dev,
 }
 
 /*
+ * Get a zone write pointer offset in blocks. zloop reports FULL zones with
+ * wp = ULLONG_MAX (the kernel defines no wp for them): never use wp then.
+ * Returns 0 on success and -1 if the write pointer is unusable.
+ */
+static int dmz_zone_wp_block(struct dmz_dev *dev,
+			     const struct blk_zone *zone, unsigned int *wp_block)
+{
+	__u64 sectors, blocks;
+
+	if (dmz_zone_cond(zone) == BLK_ZONE_COND_FULL) {
+		sectors = zone->len;
+	} else {
+		if (zone->wp == (__u64)-1 || zone->wp < zone->start ||
+		    zone->wp - zone->start > zone->len)
+			return -1;
+		sectors = zone->wp - zone->start;
+	}
+	blocks = dmz_sect2blk(sectors);
+	if (blocks > dev->zone_nr_blocks || blocks > UINT_MAX)
+		return -1;
+	*wp_block = blocks;
+	return 0;
+}
+
+/*
  * Check the bitmap of an unmapped zone: all blocks should be invalid.
  */
 static int dmz_check_unmapped_zone_bitmap(struct dmz_dev *dev,
@@ -424,7 +466,7 @@ static int dmz_check_unmapped_zone_bitmap(struct dmz_dev *dev,
 {
 	int ret = 0, ind = 4;
 	unsigned int b, zone_id = dmz_zone_id(dev, zone);
-	unsigned int bad_bits = 0;
+	unsigned int bad_bits = 0, wp_block;
 	int errors = 0;
 	__u8 *buf;
 
@@ -457,16 +499,25 @@ static int dmz_check_unmapped_zone_bitmap(struct dmz_dev *dev,
 			goto out;
 	}
 
-	if (dmz_zone_seq_req(zone) && zone->wp != zone->start) {
-		dmz_err(dev, ind,
-			"Zone %u: unmapped sequential zone not empty "
-			"(wp at +%u blocks)\n",
-			zone_id,
-			(unsigned int)dmz_sect2blk(zone->wp - zone->start));
-		errors++;
-		if (dmz_repair_dev(dev))
-			/* Reset zone */
-			ret = dmz_reset_zone(dev, zone);
+	if (dmz_zone_seq_req(zone)) {
+		/* zloop FULL wp is ULLONG_MAX: no wp - start here */
+		if (dmz_zone_wp_block(dev, zone, &wp_block)) {
+			dmz_err(dev, ind, "Zone %u: invalid write pointer\n",
+				zone_id);
+			free(buf);
+			return -1;
+		}
+		if (dmz_zone_cond(zone) == BLK_ZONE_COND_FULL ||
+		    zone->wp != zone->start) {
+			dmz_err(dev, ind,
+				"Zone %u: unmapped sequential zone not empty "
+				"(wp at +%u blocks)\n",
+				zone_id, wp_block);
+			errors++;
+			if (dmz_repair_dev(dev))
+				/* Reset zone */
+				ret = dmz_reset_zone(dev, zone);
+		}
 	}
 
 out:
@@ -504,11 +555,6 @@ static int dmz_check_mapped_zone_bitmap(struct dmz_dev *dev,
 	    (dmz_zone_is_cache(dev, zone) && (bzone_id == DMZ_MAP_UNMAPPED)))
 		return 0;
 
-	/* Read in the zone bitmap */
-	ret = dmz_read_zone_bitmap(dev, mset, dzone_id, &dbuf);
-	if (ret != 0)
-		return -1;
-
 	/*
 	 * No valid block should be present after the write pointer.
 	 * Conventional zones have no write pointer (the kernel reports -1):
@@ -516,11 +562,19 @@ static int dmz_check_mapped_zone_bitmap(struct dmz_dev *dev,
 	 * dmz_zone_is_cache() only matches the cache device's zones, so the
 	 * zoned device's conventional zones reach this point.
 	 */
-	bad_bits = 0;
-	if (dmz_zone_conv(zone) || dmz_zone_unknown(zone))
+	if (dmz_zone_conv(zone) || dmz_zone_unknown(zone)) {
 		wp_block = dev->zone_nr_blocks;
-	else
-		wp_block = dmz_sect2blk(zone->wp - zone->start);
+	} else if (dmz_zone_wp_block(dev, zone, &wp_block)) {
+		dmz_err(dev, ind, "Zone %u: invalid write pointer\n", dzone_id);
+		return -1;
+	}
+
+	/* Read in the zone bitmap */
+	ret = dmz_read_zone_bitmap(dev, mset, dzone_id, &dbuf);
+	if (ret != 0)
+		return -1;
+
+	bad_bits = 0;
 	for (b = 0; b < wp_block; b++) {
 		if (dmz_test_bit(dbuf, b))
 			dzone_weight++;
@@ -718,13 +772,21 @@ static int dmz_check_meta(struct dmz_dev *dev,
 		return -1;
 	}
 
-	/* Check zone bitmap blocks */
-	ret = dmz_check_bitmaps(dev, mset);
-	if (ret != 0) {
-		fprintf(stderr,
-			"Check %s metadata set zone bitmaps failed\n",
-			(mset->id == 0) ? "primary" : "secondary");
-		return -1;
+	/*
+	 * Check zone bitmap blocks. In check-only mode, a corrupted mapping
+	 * means zone IDs cannot be trusted, so the bitmap pass is skipped.
+	 */
+	if (dmz_repair_dev(dev) || (mset->flags & DMZ_MSET_MAP_VALID)) {
+		ret = dmz_check_bitmaps(dev, mset);
+		if (ret != 0) {
+			fprintf(stderr,
+				"Check %s metadata set zone bitmaps failed\n",
+				(mset->id == 0) ? "primary" : "secondary");
+			return -1;
+		}
+	} else {
+		dmz_msg(dev, 2,
+			"Skipping zone bitmap checks: invalid chunk mapping\n");
 	}
 
 	if (mset->flags != DMZ_MSET_VALID)
